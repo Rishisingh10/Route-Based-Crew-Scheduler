@@ -1,0 +1,6 @@
+Feature,Mean_Absolute_SHAP
+reported_sleep_quality,0.19266218437019225
+flight_hours_7_days,0.17988011327645848
+wocl_crossings_7_days,0.1110484128688306
+consecutive_early_starts,0.10956819559145144
+time_zones_crossed,0.046763777576508285

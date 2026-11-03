@@ -1,11 +1,12 @@
 import streamlit as st
 import pandas as pd
-import shap
 import matplotlib.pyplot as plt
+
 from ml_engine import prep_ml, get_flights
 from optimizer import run_solver
 
-st.set_page_config(page_title="Operations Scheduler", layout="wide")
+
+st.set_page_config(page_title="AeroRoster AI | Crew Scheduler", page_icon="✈️", layout="wide")
 
 
 @st.cache_resource
@@ -18,81 +19,163 @@ def load_flights():
     return get_flights()
 
 
-crew_all, clf, feats, explainer = load_ml()
-flights_all = load_flights()
+try:
+    crew_all, clf, feats, explainer = load_ml()
+    flights_all = load_flights()
+except Exception as exc:
+    st.error("Could not load model or flight data.")
+    st.exception(exc)
+    st.stop()
 
-st.title("Route-Based Crew Scheduler")
 
-c1, c2 = st.columns(2)
-with c1:
-    sel_dep = st.selectbox("Select Departure", ['DEL', 'BOM', 'BLR', 'HYD'])
-with c2:
-    sel_arr = st.selectbox("Select Arrival", [b for b in ['DEL', 'BOM', 'BLR', 'HYD'] if b != sel_dep])
+st.title("✈️ AeroRoster AI")
+st.caption("Prototype crew scheduling, fatigue-risk scoring, and schedule validation.")
 
-filtered_flights = flights_all[(flights_all['departure_base'] == sel_dep) & (flights_all['arrival_base'] == sel_arr)]
-filtered_crew = crew_all[crew_all['base_station'] == sel_dep]
+bases = ["DEL", "BOM", "BLR", "HYD"]
+left, right = st.columns(2)
+
+with left:
+    departure = st.selectbox("Departure Base", bases)
+with right:
+    arrival = st.selectbox("Arrival Base", [b for b in bases if b != departure])
+
+route_flights = flights_all[
+    (flights_all["departure_base"] == departure)
+    & (flights_all["arrival_base"] == arrival)
+].copy()
+local_crew = crew_all[crew_all["base_station"] == departure].copy()
+
+route_key = (departure, arrival)
+if st.session_state.get("route_key") != route_key:
+    for key in ["roster", "solver_cost", "evaluated_crew", "validation_issues"]:
+        st.session_state.pop(key, None)
+    st.session_state["route_key"] = route_key
 
 st.divider()
+m1, m2, m3 = st.columns(3)
+m1.metric("Flights on Route", len(route_flights))
+m2.metric("Local Crew", len(local_crew))
+m3.metric("Route", f"{departure} → {arrival}")
 
 col1, col2 = st.columns([1, 2])
 
 with col1:
-    st.subheader(f"Available Flights ({len(filtered_flights)})")
-    st.dataframe(filtered_flights[['flight_id', 'duration_hours']], width="stretch", hide_index=True)
+    st.subheader("Flight List")
+    if route_flights.empty:
+        st.info("No generated flights match this route.")
+    else:
+        st.dataframe(
+            route_flights[["flight_id", "departure_time", "arrival_time", "duration_hours"]],
+            width="stretch",
+            hide_index=True,
+        )
 
-    st.subheader(f"Available Local Crew ({len(filtered_crew)})")
-    st.metric("Captains", len(filtered_crew[filtered_crew['role'] == 'Captain']))
-    st.metric("First Officers", len(filtered_crew[filtered_crew['role'] == 'First_Officer']))
+    st.subheader("Crew Availability")
+    a, b = st.columns(2)
+    a.metric("Captains", int((local_crew["role"] == "Captain").sum()))
+    b.metric("First Officers", int((local_crew["role"] == "First_Officer").sum()))
 
-    with st.expander("View Raw Crew Dataset"):
-        st.dataframe(filtered_crew, width="stretch", hide_index=True)
+    with st.expander("View local crew"):
+        st.dataframe(local_crew, width="stretch", hide_index=True)
 
-    if st.button("Generate Schedule", type="primary", use_container_width=True):
-        if not filtered_flights.empty:
-            r, c, ec = run_solver(filtered_crew, filtered_flights, clf, feats)
-            st.session_state.update({'roster': r, 'cost': c, 'eval_crew': ec})
-        else:
+    if st.button("Generate and Validate Schedule", type="primary", use_container_width=True):
+        if route_flights.empty:
             st.error("No flights available for this route.")
+        elif not (local_crew["role"] == "Captain").any() or not (local_crew["role"] == "First_Officer").any():
+            st.error("Need at least one Captain and one First Officer.")
+        else:
+            try:
+                with st.spinner("Optimizing assignments and validating constraints..."):
+                    roster, cost, evaluated_crew, issues = run_solver(local_crew, route_flights, clf, feats)
+                st.session_state["roster"] = roster
+                st.session_state["solver_cost"] = cost
+                st.session_state["evaluated_crew"] = evaluated_crew
+                st.session_state["validation_issues"] = issues
+            except Exception as exc:
+                st.error("Schedule generation failed.")
+                st.exception(exc)
 
 with col2:
-    if 'roster' in st.session_state and not st.session_state['roster'].empty:
-        st.subheader("Generated Roster")
-        st.dataframe(st.session_state['roster'], width="stretch", hide_index=True)
-    elif 'roster' in st.session_state:
-        st.warning("Solver could not find a valid schedule. Constraints might be too tight.")
+    st.subheader("Generated Roster")
+    roster = st.session_state.get("roster")
+    if roster is None:
+        st.info("Choose a route and generate a schedule.")
+    elif roster.empty:
+        st.warning("No feasible schedule was generated.")
+    else:
+        st.dataframe(roster, width="stretch", hide_index=True)
+        st.metric("Optimization Cost", round(st.session_state.get("solver_cost", 0), 2))
+        st.download_button(
+            "Download roster CSV",
+            roster.to_csv(index=False).encode("utf-8"),
+            file_name=f"aeroroster_{departure}_{arrival}.csv",
+            mime="text/csv",
+        )
+
+    if "validation_issues" in st.session_state:
+        issues = st.session_state["validation_issues"]
+        st.subheader("Schedule Validation")
+        if not issues:
+            st.success("All implemented prototype checks passed for this roster.")
+        else:
+            st.error(f"{len(issues)} validation issue(s) found.")
+            for issue in issues:
+                st.write(f"- {issue}")
 
 st.divider()
 st.subheader("Explainable AI Insights")
 
-if 'eval_crew' in st.session_state:
-    bad_crew = st.session_state['eval_crew'][st.session_state['eval_crew']['ml_flag'] == 1]
-    if not bad_crew.empty:
-        pid = st.selectbox("Select Flagged Pilot to Analyze:", bad_crew['crew_id'].tolist())
-        p_data = bad_crew[bad_crew['crew_id'] == pid].iloc[0]
-
-        sv = explainer(p_data[feats].to_frame().T)
-        shap_vals = sv[0, :, 1].values if len(sv.shape) == 3 else sv[0].values
-
-        impacts = sorted(zip(feats, shap_vals), key=lambda x: abs(x[1]), reverse=True)
-        top_1 = impacts[0]
-        top_2 = impacts[1]
-
-        friendly_names = {
-            'flight_hours_7_days': 'High Weekly Flight Hours',
-            'wocl_crossings_7_days': 'Multiple Night Flights',
-            'consecutive_early_starts': 'Consecutive Early Starts',
-            'time_zones_crossed': 'Time Zones Crossed',
-            'reported_sleep_quality': 'Poor Sleep Quality'
-        }
-
-        st.error(
-            f"**AI Decision Summary:** The system prevented pilot {pid} from flying primarily due to {friendly_names.get(top_1[0])} and {friendly_names.get(top_2[0])}. These factors combined to push their fatigue risk beyond acceptable safety thresholds.")
-
-        with st.expander("View Simplified Risk Breakdown Graph"):
-            chart_data = pd.DataFrame({
-                'Risk Contribution': shap_vals
-            }, index=[friendly_names.get(f, f) for f in feats]).sort_values('Risk Contribution')
-
-            st.bar_chart(chart_data)
+evaluated = st.session_state.get("evaluated_crew")
+if evaluated is None:
+    st.info("Generate a schedule to view crew risk analysis.")
+else:
+    flagged = evaluated[evaluated["ml_flag"] == 1].copy()
+    if flagged.empty:
+        st.success("No crew were flagged by the demo fatigue model.")
     else:
-        st.success("All assigned crew members passed the AI safety checks.")
+        pilot_id = st.selectbox("Flagged crew member", flagged["crew_id"].tolist())
+        row = flagged[flagged["crew_id"] == pilot_id].iloc[0]
+        try:
+            shap_result = explainer(row[feats].to_frame().T)
+            values = shap_result.values
+            if values.ndim == 3:
+                values = values[0, :, 1]
+            elif values.ndim == 2:
+                values = values[0]
+            else:
+                values = values.flatten()
+
+            names = {
+                "flight_hours_7_days": "Flight hours in 7 days",
+                "wocl_crossings_7_days": "Night crossings in 7 days",
+                "consecutive_early_starts": "Consecutive early starts",
+                "time_zones_crossed": "Time zones crossed",
+                "reported_sleep_quality": "Reported sleep quality",
+            }
+            contributions = sorted(zip(feats, values), key=lambda x: abs(x[1]), reverse=True)
+            st.write(f"Predicted demo fatigue risk: {row['fatigue_probability']:.1%}")
+            for feature, value in contributions[:2]:
+                direction = "increased" if value > 0 else "decreased"
+                st.write(f"{names.get(feature, feature)} {direction} the model output (SHAP {value:.3f}).")
+
+            chart = pd.DataFrame({
+                "Feature": [names.get(f, f) for f, _ in contributions],
+                "SHAP value": [v for _, v in contributions],
+            }).sort_values("SHAP value")
+
+            fig, ax = plt.subplots(figsize=(8, 4))
+            ax.barh(chart["Feature"], chart["SHAP value"])
+            ax.axvline(0, linestyle="--", linewidth=1)
+            ax.set_xlabel("Contribution to model output")
+            fig.tight_layout()
+            st.pyplot(fig)
+            plt.close(fig)
+        except Exception as exc:
+            st.error("Could not calculate SHAP explanation.")
+            st.exception(exc)
+
+st.divider()
+st.caption(
+    "Research prototype using synthetic data and selected scheduling checks. "
+    "It is not certified for operational aviation use and does not establish complete DGCA compliance."
+)
